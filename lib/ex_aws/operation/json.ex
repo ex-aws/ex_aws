@@ -43,15 +43,11 @@ defimpl ExAws.Operation, for: ExAws.Operation.JSON do
     operation = handle_callbacks(operation, config)
     url = ExAws.Request.Url.build(operation, config)
 
-    headers = [
-      {"x-amz-content-sha256", ""} | operation.headers
-    ]
-
     ExAws.Request.request(
       operation.http_method,
       url,
       operation.data,
-      headers,
+      operation.headers,
       config,
       operation.service
     )
