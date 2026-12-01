@@ -1,3 +1,6 @@
+v2.8.3 (2026-12-01)
+- `ExAws.Operation.JSON` no longer sends (and signs) an empty `x-amz-content-sha256` header. Some services, such as Amazon Location Places (`geo-places`), rejected requests carrying it with "The request signature we calculated does not match the signature you provided"
+
 v2.8.2 (2026-11-25)
 - Fix `CaseClauseError` on `HEAD` requests (e.g. `ExAws.S3.head_object/3`) when using the hackney client
 - Gracefully handle error responses with a `nil` body
