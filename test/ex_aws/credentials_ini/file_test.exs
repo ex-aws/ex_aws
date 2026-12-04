@@ -163,4 +163,35 @@ defmodule ExAws.CredentialsIni.File.FileTest do
     # 1770246973949 ms / 1000 = 1770246973 seconds
     assert credentials.expiration == 1_770_246_973
   end
+
+  describe "split_command/2" do
+    alias ExAws.CredentialsIni.File, as: CredentialsIni
+
+    test "splits an unquoted credential_process on whitespace" do
+      assert CredentialsIni.split_command("/usr/bin/helper --profile  dev", {:unix, :linux}) ==
+               ["/usr/bin/helper", "--profile", "dev"]
+    end
+
+    test "keeps quoted paths and arguments together" do
+      credential_process = ~s("/home/me/.aws/op cred helper.sh" "Vault" "AWS Access Key")
+
+      assert CredentialsIni.split_command(credential_process, {:unix, :linux}) ==
+               ["/home/me/.aws/op cred helper.sh", "Vault", "AWS Access Key"]
+
+      assert CredentialsIni.split_command(~s(helper --name 'two words'), {:unix, :darwin}) ==
+               ["helper", "--name", "two words"]
+    end
+
+    test "keeps backslashes in Windows paths" do
+      credential_process = ~s("C:\\Program Files\\helper.exe" --profile "my profile" C:\\tmp\\x)
+
+      assert CredentialsIni.split_command(credential_process, {:win32, :nt}) ==
+               ["C:\\Program Files\\helper.exe", "--profile", "my profile", "C:\\tmp\\x"]
+    end
+
+    test "returns an empty list for a blank credential_process" do
+      assert CredentialsIni.split_command("  ", {:unix, :linux}) == []
+      assert CredentialsIni.split_command("  ", {:win32, :nt}) == []
+    end
+  end
 end
