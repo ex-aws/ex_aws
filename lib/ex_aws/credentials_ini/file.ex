@@ -348,13 +348,46 @@ if Code.ensure_loaded?(ConfigParser) do
     end
 
     defp execute_process(credential_process) do
-      with [command | args] <- String.split(credential_process),
+      with [command | args] <- split_command(credential_process),
            {result, 0} <- System.cmd(command, args, stderr_to_stdout: true) do
         {:ok, result}
       else
         [] -> {:error, "Could not read command from config file : #{credential_process}"}
         {error, exit_code} -> {:error, "Exit code : #{exit_code} - #{error}"}
       end
+    end
+
+    @doc false
+    # Splits `credential_process` into the command and its arguments like the
+    # AWS CLI does: with shell-like quoting and escaping on Unix, and with
+    # double quotes (keeping backslashes, which are path separators) on Windows.
+    # This allows paths and arguments that contain spaces to be quoted.
+    def split_command(credential_process, os_type \\ :os.type())
+
+    def split_command(credential_process, {:win32, _}),
+      do: split_windows_command(credential_process, [], nil)
+
+    def split_command(credential_process, _os_type), do: OptionParser.split(credential_process)
+
+    defp split_windows_command(<<>>, args, nil), do: Enum.reverse(args)
+    defp split_windows_command(<<>>, args, arg), do: Enum.reverse([arg | args])
+
+    defp split_windows_command(<<?", rest::binary>>, args, arg) do
+      {quoted, rest} =
+        case :binary.split(rest, "\"") do
+          [quoted, rest] -> {quoted, rest}
+          [quoted] -> {quoted, ""}
+        end
+
+      split_windows_command(rest, args, (arg || "") <> quoted)
+    end
+
+    defp split_windows_command(<<c, rest::binary>>, args, arg) when c in [?\s, ?\t, ?\n, ?\r] do
+      split_windows_command(rest, if(arg, do: [arg | args], else: args), nil)
+    end
+
+    defp split_windows_command(<<c, rest::binary>>, args, arg) do
+      split_windows_command(rest, args, (arg || "") <> <<c>>)
     end
 
     defp format_result(result, nil) do
