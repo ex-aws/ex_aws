@@ -200,4 +200,29 @@ defmodule ExAws.AuthCacheTest do
 
     assert CacheAdapter.get_count() == 1
   end
+
+  describe "instance role" do
+    setup :set_mox_global
+
+    test "a failed refresh raises in the caller and leaves the cache running" do
+      stub(ExAws.Request.HttpMock, :request, fn _method, _url, _body, _headers, _opts ->
+        {:ok, %{status_code: 500, body: ""}}
+      end)
+
+      cache = Process.whereis(ExAws.Config.AuthCache)
+
+      # More failures than ExAws.Supervisor's restart intensity allows.
+      for _attempt <- 1..5 do
+        assert_raise RuntimeError, ~r/Instance Meta Error: HTTP response status code 500/, fn ->
+          ExAws.Config.new(:s3,
+            http_client: ExAws.Request.HttpMock,
+            access_key_id: [:instance_role],
+            secret_access_key: [:instance_role]
+          )
+        end
+      end
+
+      assert Process.whereis(ExAws.Config.AuthCache) == cache
+    end
+  end
 end

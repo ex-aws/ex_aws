@@ -47,14 +47,14 @@ defmodule ExAws.Config.AuthCache do
     {:ok, ets}
   end
 
+  # A failed refresh is raised again in the caller: raised here, it would crash
+  # the cache, and repeated failures would make ExAws.Supervisor stop :ex_aws.
   def handle_call({:refresh_auth, config}, _from, ets) do
-    auth = refresh_auth(config, ets)
-    {:reply, auth, ets}
+    {:reply, capture(fn -> refresh_auth(config, ets) end), ets}
   end
 
   def handle_call({:refresh_pod_identity_auth, config}, _from, ets) do
-    auth = refresh_pod_identity_auth(config, ets)
-    {:reply, auth, ets}
+    {:reply, capture(fn -> refresh_pod_identity_auth(config, ets) end), ets}
   end
 
   def handle_call({:refresh_awscli_config, profile, expiration}, _from, ets) do
@@ -68,13 +68,15 @@ defmodule ExAws.Config.AuthCache do
     end
   end
 
+  # A failed background refresh keeps the cached credentials; the next call
+  # after they expire refreshes them again.
   def handle_info({:refresh_auth, config}, ets) do
-    refresh_auth(config, ets)
+    log_failure(capture(fn -> refresh_auth(config, ets) end))
     {:noreply, ets}
   end
 
   def handle_info({:refresh_pod_identity_auth, config}, ets) do
-    refresh_pod_identity_auth(config, ets)
+    log_failure(capture(fn -> refresh_pod_identity_auth(config, ets) end))
     {:noreply, ets}
   end
 
@@ -151,14 +153,14 @@ defmodule ExAws.Config.AuthCache do
   end
 
   defp refresh_auth_if_required([], config) do
-    GenServer.call(__MODULE__, {:refresh_auth, config}, 30_000)
+    call_refresh({:refresh_auth, config})
   end
 
   defp refresh_auth_if_required([{_key, cached_auth}], config) do
     if next_refresh_in(cached_auth) > 0 do
       cached_auth
     else
-      GenServer.call(__MODULE__, {:refresh_auth, config}, 30_000)
+      call_refresh({:refresh_auth, config})
     end
   end
 
@@ -190,15 +192,38 @@ defmodule ExAws.Config.AuthCache do
   end
 
   defp refresh_pod_identity_if_required([], config) do
-    GenServer.call(__MODULE__, {:refresh_pod_identity_auth, config}, 30_000)
+    call_refresh({:refresh_pod_identity_auth, config})
   end
 
   defp refresh_pod_identity_if_required([{_key, cached_auth}], config) do
     if next_refresh_in(cached_auth) > 0 do
       cached_auth
     else
-      GenServer.call(__MODULE__, {:refresh_pod_identity_auth, config}, 30_000)
+      call_refresh({:refresh_pod_identity_auth, config})
     end
+  end
+
+  defp call_refresh(request) do
+    case GenServer.call(__MODULE__, request, 30_000) do
+      {:ok, auth} -> auth
+      {:error, kind, reason, stacktrace} -> :erlang.raise(kind, reason, stacktrace)
+    end
+  end
+
+  defp capture(fun) do
+    {:ok, fun.()}
+  catch
+    kind, reason -> {:error, kind, reason, __STACKTRACE__}
+  end
+
+  defp log_failure({:ok, _auth}), do: :ok
+
+  defp log_failure({:error, kind, reason, stacktrace}) do
+    require Logger
+
+    Logger.error(
+      "Failed to refresh AWS credentials: #{Exception.format(kind, reason, stacktrace)}"
+    )
   end
 
   defp refresh_pod_identity_auth(config, ets) do
