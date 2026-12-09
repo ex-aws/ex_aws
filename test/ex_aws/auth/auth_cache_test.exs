@@ -1,6 +1,7 @@
 defmodule ExAws.AuthCacheTest do
   use ExUnit.Case, async: false
 
+  import ExUnit.CaptureLog
   import Mox
 
   @response {:ok, %{status_code: 200, body: %{}}}
@@ -224,5 +225,103 @@ defmodule ExAws.AuthCacheTest do
 
       assert Process.whereis(ExAws.Config.AuthCache) == cache
     end
+
+    test "a failed background refresh logs, leaves the cache running and keeps the cached credentials" do
+      on_exit(&restart_auth_cache/0)
+
+      stub(ExAws.Request.HttpMock, :request, fn :get, url, _body, _headers, _opts ->
+        if String.ends_with?(url, "/iam/security-credentials/") do
+          {:ok, %{status_code: 200, body: "test-role"}}
+        else
+          {:ok, %{status_code: 200, body: Jason.encode!(instance_credentials())}}
+        end
+      end)
+
+      config = instance_role_config()
+      assert config.access_key_id == "AKIDINSTANCE"
+      cache = Process.whereis(ExAws.Config.AuthCache)
+      cached = :ets.lookup(ExAws.Config.AuthCache, :aws_instance_auth)
+
+      stub(ExAws.Request.HttpMock, :request, fn _method, _url, _body, _headers, _opts ->
+        {:ok, %{status_code: 500, body: ""}}
+      end)
+
+      log =
+        capture_log(fn ->
+          send(cache, {:refresh_auth, config})
+          :sys.get_state(cache)
+        end)
+
+      assert log =~ "Failed to refresh AWS credentials"
+      assert log =~ "Instance Meta Error: HTTP response status code 500"
+      assert Process.whereis(ExAws.Config.AuthCache) == cache
+      assert :ets.lookup(ExAws.Config.AuthCache, :aws_instance_auth) == cached
+    end
+  end
+
+  describe "pod identity" do
+    setup :set_mox_global
+
+    setup do
+      token_file = Path.join(System.tmp_dir!(), "ex_aws_pod_identity_token")
+      File.write!(token_file, "pod-token")
+      System.put_env("AWS_CONTAINER_CREDENTIALS_FULL_URI", "http://169.254.170.23/v1/credentials")
+      System.put_env("AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE", token_file)
+
+      on_exit(fn ->
+        System.delete_env("AWS_CONTAINER_CREDENTIALS_FULL_URI")
+        System.delete_env("AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE")
+        File.rm(token_file)
+      end)
+    end
+
+    test "a failed refresh raises in the caller and leaves the cache running" do
+      stub(ExAws.Request.HttpMock, :request, fn _method, _url, _body, _headers, _opts ->
+        {:ok, %{status_code: 500, body: "unavailable"}}
+      end)
+
+      cache = Process.whereis(ExAws.Config.AuthCache)
+
+      for _attempt <- 1..5 do
+        assert_raise RuntimeError, ~r/Pod Identity Error: "HTTP 500: unavailable"/, fn ->
+          ExAws.Config.new(:s3,
+            http_client: ExAws.Request.HttpMock,
+            access_key_id: [:pod_identity],
+            secret_access_key: [:pod_identity]
+          )
+        end
+      end
+
+      assert Process.whereis(ExAws.Config.AuthCache) == cache
+    end
+  end
+
+  # Expiring in 8 minutes: inside the 5-minute refresh lead time plus 3 minutes, so the
+  # scheduled refresh doesn't fire during the test but a sent one fetches again.
+  defp instance_credentials() do
+    %{
+      "AccessKeyId" => "AKIDINSTANCE",
+      "SecretAccessKey" => "instance-secret",
+      "Token" => "instance-token",
+      "Expiration" =>
+        DateTime.utc_now()
+        |> DateTime.add(480)
+        |> DateTime.truncate(:second)
+        |> DateTime.to_iso8601()
+    }
+  end
+
+  defp instance_role_config() do
+    ExAws.Config.new(:s3,
+      http_client: ExAws.Request.HttpMock,
+      access_key_id: [:instance_role],
+      secret_access_key: [:instance_role]
+    )
+  end
+
+  # The cache holds credentials from the test; restart it with an empty table.
+  defp restart_auth_cache() do
+    :ok = Supervisor.terminate_child(ExAws.Supervisor, ExAws.Config.AuthCache)
+    {:ok, _pid} = Supervisor.restart_child(ExAws.Supervisor, ExAws.Config.AuthCache)
   end
 end
