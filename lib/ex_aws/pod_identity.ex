@@ -66,7 +66,8 @@ defmodule ExAws.PodIdentity do
           {:ok, %{status_code: 200, body: body}} ->
             case config.json_codec.decode(body) do
               {:ok, credentials} -> {:ok, credentials}
-              {:error, reason} -> {:error, "Failed to decode credentials JSON: #{reason}"}
+              # The decode error can hold the body, and with it the credentials.
+              {:error, _reason} -> {:error, "Failed to decode credentials JSON"}
             end
 
           {:ok, %{status_code: status_code, body: body}} ->

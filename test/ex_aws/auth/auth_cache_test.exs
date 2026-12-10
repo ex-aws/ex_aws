@@ -360,6 +360,21 @@ defmodule ExAws.AuthCacheTest do
       assert Process.whereis(ExAws.Config.AuthCache) == cache
     end
 
+    test "a malformed credentials body does not reach the error message" do
+      stub_http(fn _url ->
+        {:ok,
+         %{
+           status_code: 200,
+           body: ~s({"AccessKeyId": "AKIDLEAK", "SecretAccessKey": "SECRETLEAK")
+         }}
+      end)
+
+      error = assert_raise RuntimeError, fn -> pod_identity_config() end
+
+      assert error.message =~ "Failed to decode credentials JSON"
+      refute error.message =~ "LEAK"
+    end
+
     test "a pod identity failure leaves the cached instance-role credentials alone" do
       stub_http(&instance_role_response/1)
       instance_role_config()
