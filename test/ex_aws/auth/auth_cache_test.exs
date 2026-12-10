@@ -248,7 +248,7 @@ defmodule ExAws.AuthCacheTest do
 
       log =
         capture_log(fn ->
-          send(cache, {:refresh_auth, config})
+          send(cache, {:refresh, :aws_instance_auth, config})
           :sys.get_state(cache)
         end)
 

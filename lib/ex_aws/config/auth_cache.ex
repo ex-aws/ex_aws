@@ -20,15 +20,9 @@ defmodule ExAws.Config.AuthCache do
     GenServer.start_link(__MODULE__, :ok, Keyword.put(opts, :name, __MODULE__))
   end
 
-  def get(config) do
-    :ets.lookup(__MODULE__, @instance_auth_key)
-    |> refresh_auth_if_required(config)
-  end
+  def get(config), do: refresh_if_required(@instance_auth_key, config)
 
-  def get(:pod_identity, config) do
-    :ets.lookup(__MODULE__, @pod_identity_auth_key)
-    |> refresh_pod_identity_if_required(config)
-  end
+  def get(:pod_identity, config), do: refresh_if_required(@pod_identity_auth_key, config)
 
   def get(profile, expiration) do
     case :ets.lookup(__MODULE__, {:awscli, profile}) do
@@ -49,12 +43,8 @@ defmodule ExAws.Config.AuthCache do
 
   # A failed refresh is raised again in the caller: raised here, it would crash
   # the cache, and repeated failures would make ExAws.Supervisor stop :ex_aws.
-  def handle_call({:refresh_auth, config}, _from, ets) do
-    {:reply, capture(fn -> refresh_auth(config, ets) end), ets}
-  end
-
-  def handle_call({:refresh_pod_identity_auth, config}, _from, ets) do
-    {:reply, capture(fn -> refresh_pod_identity_auth(config, ets) end), ets}
+  def handle_call({:refresh, key, config}, _from, ets) do
+    {:reply, capture(fn -> refresh(key, config, ets) end), ets}
   end
 
   def handle_call({:refresh_awscli_config, profile, expiration}, _from, ets) do
@@ -70,13 +60,8 @@ defmodule ExAws.Config.AuthCache do
 
   # A failed background refresh keeps the cached credentials; the next call
   # after they expire refreshes them again.
-  def handle_info({:refresh_auth, config}, ets) do
-    log_failure(capture(fn -> refresh_auth(config, ets) end))
-    {:noreply, ets}
-  end
-
-  def handle_info({:refresh_pod_identity_auth, config}, ets) do
-    log_failure(capture(fn -> refresh_pod_identity_auth(config, ets) end))
+  def handle_info({:refresh, key, config}, ets) do
+    log_failure(capture(fn -> refresh(key, config, ets) end))
     {:noreply, ets}
   end
 
@@ -152,54 +137,53 @@ defmodule ExAws.Config.AuthCache do
     end
   end
 
-  defp refresh_auth_if_required([], config) do
-    call_refresh({:refresh_auth, config})
-  end
+  defp refresh_if_required(key, config) do
+    case :ets.lookup(__MODULE__, key) do
+      [{^key, cached_auth}] ->
+        if next_refresh_in(cached_auth) > 0 do
+          cached_auth
+        else
+          call_refresh({:refresh, key, config})
+        end
 
-  defp refresh_auth_if_required([{_key, cached_auth}], config) do
-    if next_refresh_in(cached_auth) > 0 do
-      cached_auth
-    else
-      call_refresh({:refresh_auth, config})
+      [] ->
+        call_refresh({:refresh, key, config})
     end
   end
 
-  defp refresh_auth(config, ets) do
-    :ets.lookup(__MODULE__, @instance_auth_key)
-    |> refresh_auth_if_stale(config, ets)
-  end
+  defp refresh(key, config, ets) do
+    case :ets.lookup(ets, key) do
+      [{^key, cached_auth}] ->
+        if next_refresh_in(cached_auth) > @refresh_lead_time do
+          cached_auth
+        else
+          refresh_now(key, config, ets)
+        end
 
-  defp refresh_auth_if_stale([], config, ets) do
-    refresh_auth_now(config, ets)
-  end
-
-  defp refresh_auth_if_stale([{_key, cached_auth}], config, ets) do
-    if next_refresh_in(cached_auth) > @refresh_lead_time do
-      # we still have a valid auth token, so simply return that
-      cached_auth
-    else
-      refresh_auth_now(config, ets)
+      [] ->
+        refresh_now(key, config, ets)
     end
   end
 
-  defp refresh_auth_if_stale(_, config, ets), do: refresh_auth_now(config, ets)
+  defp refresh_now(key, config, ets) do
+    case fetch(key, config) do
+      :unavailable ->
+        %{}
 
-  defp refresh_auth_now(config, ets) do
-    auth = ExAws.InstanceMeta.security_credentials(config)
-    :ets.insert(ets, {@instance_auth_key, auth})
-    Process.send_after(__MODULE__, {:refresh_auth, config}, next_refresh_in(auth))
-    auth
+      auth ->
+        :ets.insert(ets, {key, auth})
+        Process.send_after(__MODULE__, {:refresh, key, config}, next_refresh_in(auth))
+        auth
+    end
   end
 
-  defp refresh_pod_identity_if_required([], config) do
-    call_refresh({:refresh_pod_identity_auth, config})
-  end
+  defp fetch(@instance_auth_key, config), do: ExAws.InstanceMeta.security_credentials(config)
 
-  defp refresh_pod_identity_if_required([{_key, cached_auth}], config) do
-    if next_refresh_in(cached_auth) > 0 do
-      cached_auth
+  defp fetch(@pod_identity_auth_key, config) do
+    if ExAws.PodIdentity.available?() do
+      ExAws.PodIdentity.security_credentials(config)
     else
-      call_refresh({:refresh_pod_identity_auth, config})
+      :unavailable
     end
   end
 
@@ -224,38 +208,6 @@ defmodule ExAws.Config.AuthCache do
     Logger.error(
       "Failed to refresh AWS credentials: #{Exception.format(kind, reason, stacktrace)}"
     )
-  end
-
-  defp refresh_pod_identity_auth(config, ets) do
-    :ets.lookup(__MODULE__, @pod_identity_auth_key)
-    |> refresh_pod_identity_if_stale(config, ets)
-  end
-
-  defp refresh_pod_identity_if_stale([], config, ets) do
-    refresh_pod_identity_now(config, ets)
-  end
-
-  defp refresh_pod_identity_if_stale([{_key, cached_auth}], config, ets) do
-    if next_refresh_in(cached_auth) > @refresh_lead_time do
-      cached_auth
-    else
-      refresh_pod_identity_now(config, ets)
-    end
-  end
-
-  defp refresh_pod_identity_if_stale(_, config, ets), do: refresh_pod_identity_now(config, ets)
-
-  defp refresh_pod_identity_now(config, ets) do
-    # Only attempt pod identity if the environment is properly configured
-    if ExAws.PodIdentity.available?() do
-      auth = ExAws.PodIdentity.security_credentials(config)
-      :ets.insert(ets, {@pod_identity_auth_key, auth})
-      Process.send_after(__MODULE__, {:refresh_pod_identity_auth, config}, next_refresh_in(auth))
-      auth
-    else
-      # Return empty map if pod identity is not available
-      %{}
-    end
   end
 
   defp next_refresh_in(%{expiration: expiration}) when is_integer(expiration) do
