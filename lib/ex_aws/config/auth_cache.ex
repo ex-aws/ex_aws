@@ -12,7 +12,7 @@ defmodule ExAws.Config.AuthCache do
   # Callers stop using credentials this long before they expire.
   @validity_margin 60_000
   # After a failed fetch, callers get the same error without a new fetch for this long.
-  @fail_fast_window 5_000
+  @fail_fast_window 1_000
   @retry_base 30_000
   @retry_cap 120_000
   @min_refresh_interval 30_000

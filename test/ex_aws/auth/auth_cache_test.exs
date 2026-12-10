@@ -235,7 +235,7 @@ defmodule ExAws.AuthCacheTest do
       stub_http(fn _url -> {:ok, %{status_code: 500, body: ""}} end)
       assert_raise RuntimeError, fn -> instance_role_config() end
 
-      age_failure(:aws_instance_auth, 6_000)
+      age_failure(:aws_instance_auth, 2_000)
       stub_http(&instance_role_response/1)
 
       assert instance_role_config().access_key_id == "AKIDINSTANCE"
