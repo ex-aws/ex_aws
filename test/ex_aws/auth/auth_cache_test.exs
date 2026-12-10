@@ -205,57 +205,128 @@ defmodule ExAws.AuthCacheTest do
   describe "instance role" do
     setup :set_mox_global
 
-    test "a failed refresh raises in the caller and leaves the cache running" do
-      stub(ExAws.Request.HttpMock, :request, fn _method, _url, _body, _headers, _opts ->
-        {:ok, %{status_code: 500, body: ""}}
-      end)
+    setup do
+      on_exit(&restart_auth_cache/0)
+    end
 
+    test "a failed fetch raises in the caller, then fails fast without a new request" do
+      requests = stub_http(fn _url -> {:ok, %{status_code: 500, body: ""}} end)
       cache = Process.whereis(ExAws.Config.AuthCache)
 
-      # More failures than ExAws.Supervisor's restart intensity allows.
-      for _attempt <- 1..5 do
+      assert_raise RuntimeError, ~r/Instance Meta Error: HTTP response status code 500/, fn ->
+        instance_role_config()
+      end
+
+      after_first = :counters.get(requests, 1)
+
+      # More failures than ExAws.Supervisor's restart intensity allows; the
+      # last one has another config, as the window is per source.
+      for region <- ["us-east-1", "us-east-1", "us-east-1", "us-east-1", "eu-west-1"] do
         assert_raise RuntimeError, ~r/Instance Meta Error: HTTP response status code 500/, fn ->
-          ExAws.Config.new(:s3,
-            http_client: ExAws.Request.HttpMock,
-            access_key_id: [:instance_role],
-            secret_access_key: [:instance_role]
-          )
+          instance_role_config(region: region)
         end
       end
 
+      assert :counters.get(requests, 1) == after_first
       assert Process.whereis(ExAws.Config.AuthCache) == cache
     end
 
-    test "a failed background refresh logs, leaves the cache running and keeps the cached credentials" do
-      on_exit(&restart_auth_cache/0)
+    test "after the fail-fast window a caller fetches again" do
+      stub_http(fn _url -> {:ok, %{status_code: 500, body: ""}} end)
+      assert_raise RuntimeError, fn -> instance_role_config() end
 
-      stub(ExAws.Request.HttpMock, :request, fn :get, url, _body, _headers, _opts ->
-        if String.ends_with?(url, "/iam/security-credentials/") do
-          {:ok, %{status_code: 200, body: "test-role"}}
-        else
-          {:ok, %{status_code: 200, body: Jason.encode!(instance_credentials())}}
-        end
-      end)
+      age_failure(:aws_instance_auth, 6_000)
+      stub_http(&instance_role_response/1)
 
+      assert instance_role_config().access_key_id == "AKIDINSTANCE"
+    end
+
+    test "concurrent callers on an empty cache share one fetch" do
+      requests = stub_http(&instance_role_response/1)
+
+      keys =
+        1..2
+        |> Enum.map(fn _ -> Task.async(fn -> instance_role_config().access_key_id end) end)
+        |> Task.await_many()
+
+      assert keys == ["AKIDINSTANCE", "AKIDINSTANCE"]
+      # The role name, then its credentials.
+      assert :counters.get(requests, 1) == 2
+    end
+
+    test "credentials that expire inside the lead time do not start a refresh loop" do
+      requests = stub_http(&instance_role_response(&1, expires_in: 180))
+
+      instance_role_config()
+      Process.sleep(300)
+
+      assert :counters.get(requests, 1) == 2
+    end
+
+    test "a failed background refresh logs, keeps serving the cached credentials and retries" do
+      stub_http(&instance_role_response/1)
       config = instance_role_config()
-      assert config.access_key_id == "AKIDINSTANCE"
       cache = Process.whereis(ExAws.Config.AuthCache)
       cached = :ets.lookup(ExAws.Config.AuthCache, :aws_instance_auth)
+      timer = timer(:aws_instance_auth)
 
-      stub(ExAws.Request.HttpMock, :request, fn _method, _url, _body, _headers, _opts ->
-        {:ok, %{status_code: 500, body: ""}}
-      end)
+      requests = stub_http(fn _url -> {:ok, %{status_code: 500, body: ""}} end)
 
-      log =
-        capture_log(fn ->
-          send(cache, {:refresh, :aws_instance_auth, config})
-          :sys.get_state(cache)
-        end)
+      log = capture_log(fn -> run_refresh(cache, :aws_instance_auth, config, 0, timer) end)
 
       assert log =~ "Failed to refresh AWS credentials"
       assert log =~ "Instance Meta Error: HTTP response status code 500"
       assert Process.whereis(ExAws.Config.AuthCache) == cache
       assert :ets.lookup(ExAws.Config.AuthCache, :aws_instance_auth) == cached
+      assert timer(:aws_instance_auth) != timer
+
+      after_refresh = :counters.get(requests, 1)
+      assert instance_role_config().access_key_id == "AKIDINSTANCE"
+      assert :counters.get(requests, 1) == after_refresh
+    end
+
+    test "a background retry that succeeds stores the new credentials" do
+      stub_http(&instance_role_response/1)
+      config = instance_role_config()
+      cache = Process.whereis(ExAws.Config.AuthCache)
+
+      stub_http(fn _url -> {:ok, %{status_code: 500, body: ""}} end)
+
+      capture_log(fn ->
+        run_refresh(cache, :aws_instance_auth, config, 0, timer(:aws_instance_auth))
+      end)
+
+      stub_http(&instance_role_response(&1, key: "AKIDNEW"))
+      run_refresh(cache, :aws_instance_auth, config, 1, timer(:aws_instance_auth))
+
+      assert instance_role_config().access_key_id == "AKIDNEW"
+    end
+
+    test "a background refresh stops once the credentials are no longer valid" do
+      stub_http(&instance_role_response(&1, expires_in: 30))
+      config = instance_role_config()
+      cache = Process.whereis(ExAws.Config.AuthCache)
+      timer = timer(:aws_instance_auth)
+
+      stub_http(fn _url -> {:ok, %{status_code: 500, body: ""}} end)
+      capture_log(fn -> run_refresh(cache, :aws_instance_auth, config, 0, timer) end)
+
+      assert timer(:aws_instance_auth) == timer
+
+      assert_raise RuntimeError, ~r/Instance Meta Error: HTTP response status code 500/, fn ->
+        instance_role_config()
+      end
+    end
+
+    test "a superseded refresh timer does nothing" do
+      stub_http(&instance_role_response/1)
+      config = instance_role_config()
+      cache = Process.whereis(ExAws.Config.AuthCache)
+
+      requests = stub_http(&instance_role_response/1)
+      run_refresh(cache, :aws_instance_auth, config, 0, make_ref())
+
+      assert :counters.get(requests, 1) == 0
     end
   end
 
@@ -272,54 +343,136 @@ defmodule ExAws.AuthCacheTest do
         System.delete_env("AWS_CONTAINER_CREDENTIALS_FULL_URI")
         System.delete_env("AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE")
         File.rm(token_file)
+        restart_auth_cache()
       end)
     end
 
-    test "a failed refresh raises in the caller and leaves the cache running" do
-      stub(ExAws.Request.HttpMock, :request, fn _method, _url, _body, _headers, _opts ->
-        {:ok, %{status_code: 500, body: "unavailable"}}
-      end)
-
+    test "a failed fetch raises in the caller and leaves the cache running" do
+      stub_http(fn _url -> {:ok, %{status_code: 500, body: "unavailable"}} end)
       cache = Process.whereis(ExAws.Config.AuthCache)
 
       for _attempt <- 1..5 do
         assert_raise RuntimeError, ~r/Pod Identity Error: "HTTP 500: unavailable"/, fn ->
-          ExAws.Config.new(:s3,
-            http_client: ExAws.Request.HttpMock,
-            access_key_id: [:pod_identity],
-            secret_access_key: [:pod_identity]
-          )
+          pod_identity_config()
         end
       end
 
       assert Process.whereis(ExAws.Config.AuthCache) == cache
     end
+
+    test "a pod identity failure leaves the cached instance-role credentials alone" do
+      stub_http(&instance_role_response/1)
+      instance_role_config()
+      cached = :ets.lookup(ExAws.Config.AuthCache, :aws_instance_auth)
+
+      stub_http(fn _url -> {:ok, %{status_code: 500, body: "unavailable"}} end)
+      assert_raise RuntimeError, fn -> pod_identity_config() end
+
+      assert :ets.lookup(ExAws.Config.AuthCache, :aws_instance_auth) == cached
+    end
+
+    test "without the environment it returns no credentials and stores nothing" do
+      System.delete_env("AWS_CONTAINER_CREDENTIALS_FULL_URI")
+      requests = stub_http(fn _url -> {:ok, %{status_code: 500, body: ""}} end)
+
+      assert ExAws.Config.AuthCache.get(:pod_identity, %{}) == %{}
+      assert :ets.lookup(ExAws.Config.AuthCache, :aws_pod_identity_auth) == []
+      assert :ets.lookup(ExAws.Config.AuthCache, {:last_failure, :aws_pod_identity_auth}) == []
+      assert :counters.get(requests, 1) == 0
+    end
   end
 
-  # Expiring in 8 minutes: inside the 5-minute refresh lead time plus 3 minutes, so the
-  # scheduled refresh doesn't fire during the test but a sent one fetches again.
-  defp instance_credentials() do
-    %{
-      "AccessKeyId" => "AKIDINSTANCE",
-      "SecretAccessKey" => "instance-secret",
-      "Token" => "instance-token",
-      "Expiration" =>
-        DateTime.utc_now()
-        |> DateTime.add(480)
-        |> DateTime.truncate(:second)
-        |> DateTime.to_iso8601()
-    }
+  describe "delays" do
+    test "a failed background refresh retries after 30 s, doubling to a 2 minute cap" do
+      assert Enum.map(0..4, &ExAws.Config.AuthCache.retry_delay/1) ==
+               [30_000, 60_000, 120_000, 120_000, 120_000]
+    end
+
+    test "the next refresh is 5 minutes before expiry, but at least 30 s away" do
+      assert_in_delta ExAws.Config.AuthCache.refresh_delay(%{expiration: expires_at(480)}),
+                      180_000,
+                      2_000
+
+      assert ExAws.Config.AuthCache.refresh_delay(%{expiration: expires_at(180)}) == 30_000
+      assert ExAws.Config.AuthCache.refresh_delay(%{expiration: "garbage"}) == 30_000
+    end
   end
 
-  defp instance_role_config() do
-    ExAws.Config.new(:s3,
-      http_client: ExAws.Request.HttpMock,
-      access_key_id: [:instance_role],
-      secret_access_key: [:instance_role]
+  # Counts the requests it answers.
+  defp stub_http(respond) do
+    requests = :counters.new(1, [])
+
+    stub(ExAws.Request.HttpMock, :request, fn _method, url, _body, _headers, _opts ->
+      :counters.add(requests, 1, 1)
+      respond.(url)
+    end)
+
+    requests
+  end
+
+  defp instance_role_response(url, opts \\ []) do
+    if String.ends_with?(url, "/iam/security-credentials/") do
+      {:ok, %{status_code: 200, body: "test-role"}}
+    else
+      body = %{
+        "AccessKeyId" => Keyword.get(opts, :key, "AKIDINSTANCE"),
+        "SecretAccessKey" => "instance-secret",
+        "Token" => "instance-token",
+        # 8 minutes: inside the 5-minute lead time plus 3, so the scheduled
+        # refresh does not fire during a test.
+        "Expiration" => expires_at(Keyword.get(opts, :expires_in, 480))
+      }
+
+      {:ok, %{status_code: 200, body: Jason.encode!(body)}}
+    end
+  end
+
+  defp expires_at(seconds) do
+    DateTime.utc_now()
+    |> DateTime.add(seconds)
+    |> DateTime.truncate(:second)
+    |> DateTime.to_iso8601()
+  end
+
+  defp instance_role_config(opts \\ []) do
+    ExAws.Config.new(
+      :s3,
+      [
+        http_client: ExAws.Request.HttpMock,
+        access_key_id: [:instance_role],
+        secret_access_key: [:instance_role]
+      ] ++ opts
     )
   end
 
-  # The cache holds credentials from the test; restart it with an empty table.
+  defp pod_identity_config() do
+    ExAws.Config.new(:s3,
+      http_client: ExAws.Request.HttpMock,
+      access_key_id: [:pod_identity],
+      secret_access_key: [:pod_identity]
+    )
+  end
+
+  defp timer(key) do
+    [{_, timer}] = :ets.lookup(ExAws.Config.AuthCache, {:timer, key})
+    timer
+  end
+
+  defp run_refresh(cache, key, config, attempt, timer) do
+    send(cache, {:refresh, key, config, attempt, timer})
+    :sys.get_state(cache)
+  end
+
+  defp age_failure(key, ms) do
+    failed_at = System.monotonic_time(:millisecond) - ms
+    # The table is protected: write from the cache process.
+    :sys.replace_state(ExAws.Config.AuthCache, fn ets ->
+      true = :ets.update_element(ets, {:last_failure, key}, {2, failed_at})
+      ets
+    end)
+  end
+
+  # The cache holds credentials and failures from the test; restart it with an empty table.
   defp restart_auth_cache() do
     :ok = Supervisor.terminate_child(ExAws.Supervisor, ExAws.Config.AuthCache)
     {:ok, _pid} = Supervisor.restart_child(ExAws.Supervisor, ExAws.Config.AuthCache)

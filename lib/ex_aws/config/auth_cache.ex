@@ -9,6 +9,14 @@ defmodule ExAws.Config.AuthCache do
   @instance_auth_key :aws_instance_auth
   @pod_identity_auth_key :aws_pod_identity_auth
 
+  # Callers stop using credentials this long before they expire.
+  @validity_margin 60_000
+  # After a failed fetch, callers get the same error without a new fetch for this long.
+  @fail_fast_window 5_000
+  @retry_base 30_000
+  @retry_cap 120_000
+  @min_refresh_interval 30_000
+
   defmodule AuthConfigAdapter do
     @moduledoc false
 
@@ -20,9 +28,9 @@ defmodule ExAws.Config.AuthCache do
     GenServer.start_link(__MODULE__, :ok, Keyword.put(opts, :name, __MODULE__))
   end
 
-  def get(config), do: refresh_if_required(@instance_auth_key, config)
+  def get(config), do: cached_or_fetch(@instance_auth_key, config)
 
-  def get(:pod_identity, config), do: refresh_if_required(@pod_identity_auth_key, config)
+  def get(:pod_identity, config), do: cached_or_fetch(@pod_identity_auth_key, config)
 
   def get(profile, expiration) do
     case :ets.lookup(__MODULE__, {:awscli, profile}) do
@@ -41,10 +49,16 @@ defmodule ExAws.Config.AuthCache do
     {:ok, ets}
   end
 
-  # A failed refresh is raised again in the caller: raised here, it would crash
+  # A failed fetch is raised again in the caller: raised here, it would crash
   # the cache, and repeated failures would make ExAws.Supervisor stop :ex_aws.
-  def handle_call({:refresh, key, config}, _from, ets) do
-    {:reply, capture(fn -> refresh(key, config, ets) end), ets}
+  def handle_call({:fetch, key, config}, _from, ets) do
+    reply =
+      with :none <- valid_cached(ets, key),
+           :none <- recent_failure(ets, key) do
+        fetch_and_store(key, config, ets)
+      end
+
+    {:reply, reply, ets}
   end
 
   def handle_call({:refresh_awscli_config, profile, expiration}, _from, ets) do
@@ -58,10 +72,13 @@ defmodule ExAws.Config.AuthCache do
     end
   end
 
-  # A failed background refresh keeps the cached credentials; the next call
-  # after they expire refreshes them again.
-  def handle_info({:refresh, key, config}, ets) do
-    log_failure(capture(fn -> refresh(key, config, ets) end))
+  # Callers keep the cached credentials while a background refresh fails; it
+  # retries until they expire, then the next caller fetches.
+  def handle_info({:refresh, key, config, attempt, timer}, ets) do
+    if :ets.lookup(ets, {:timer, key}) == [{{:timer, key}, timer}] do
+      background_refresh(key, config, attempt, ets)
+    end
+
     {:noreply, ets}
   end
 
@@ -137,45 +154,90 @@ defmodule ExAws.Config.AuthCache do
     end
   end
 
-  defp refresh_if_required(key, config) do
-    case :ets.lookup(__MODULE__, key) do
-      [{^key, cached_auth}] ->
-        if next_refresh_in(cached_auth) > 0 do
-          cached_auth
-        else
-          call_refresh({:refresh, key, config})
-        end
-
-      [] ->
-        call_refresh({:refresh, key, config})
-    end
-  end
-
-  defp refresh(key, config, ets) do
-    case :ets.lookup(ets, key) do
-      [{^key, cached_auth}] ->
-        if next_refresh_in(cached_auth) > @refresh_lead_time do
-          cached_auth
-        else
-          refresh_now(key, config, ets)
-        end
-
-      [] ->
-        refresh_now(key, config, ets)
-    end
-  end
-
-  defp refresh_now(key, config, ets) do
-    case fetch(key, config) do
-      :unavailable ->
-        %{}
-
-      auth ->
-        :ets.insert(ets, {key, auth})
-        Process.send_after(__MODULE__, {:refresh, key, config}, next_refresh_in(auth))
+  defp cached_or_fetch(key, config) do
+    case valid_cached(__MODULE__, key) do
+      {:ok, auth} ->
         auth
+
+      :none ->
+        case GenServer.call(__MODULE__, {:fetch, key, config}, 30_000) do
+          {:ok, auth} -> auth
+          {:error, kind, reason, stacktrace} -> :erlang.raise(kind, reason, stacktrace)
+        end
     end
   end
+
+  defp valid_cached(ets, key) do
+    case :ets.lookup(ets, key) do
+      [{^key, auth}] -> if expires_in(auth) > @validity_margin, do: {:ok, auth}, else: :none
+      [] -> :none
+    end
+  end
+
+  defp recent_failure(ets, key) do
+    case :ets.lookup(ets, {:last_failure, key}) do
+      [{_, failed_at, error}] -> if now() - failed_at < @fail_fast_window, do: error, else: :none
+      [] -> :none
+    end
+  end
+
+  defp fetch_and_store(key, config, ets) do
+    case capture(fn -> fetch(key, config) end) do
+      {:ok, :unavailable} ->
+        {:ok, %{}}
+
+      {:ok, auth} ->
+        store(key, config, auth, ets)
+        {:ok, auth}
+
+      {:error, _kind, _reason, _stacktrace} = error ->
+        :ets.insert(ets, {{:last_failure, key}, now(), error})
+        error
+    end
+  end
+
+  defp background_refresh(key, config, attempt, ets) do
+    case capture(fn -> fetch(key, config) end) do
+      {:ok, :unavailable} ->
+        :ok
+
+      {:ok, auth} ->
+        store(key, config, auth, ets)
+
+      {:error, kind, reason, stacktrace} ->
+        require Logger
+
+        Logger.error(
+          "Failed to refresh AWS credentials: #{Exception.format(kind, reason, stacktrace)}"
+        )
+
+        if valid_cached(ets, key) != :none do
+          schedule_refresh(key, config, retry_delay(attempt), attempt + 1, ets)
+        end
+    end
+  end
+
+  defp store(key, config, auth, ets) do
+    :ets.insert(ets, {key, auth})
+    :ets.delete(ets, {:last_failure, key})
+    schedule_refresh(key, config, refresh_delay(auth), 0, ets)
+  end
+
+  # Only the timer stored for a key runs, so a fetch by a caller after expiry
+  # does not leave a second refresh chain behind the background one.
+  defp schedule_refresh(key, config, delay, attempt, ets) do
+    timer = make_ref()
+    :ets.insert(ets, {{:timer, key}, timer})
+    Process.send_after(self(), {:refresh, key, config, attempt, timer}, delay)
+  end
+
+  @doc false
+  def refresh_delay(auth), do: max(next_refresh_in(auth), @min_refresh_interval)
+
+  @doc false
+  def retry_delay(attempt), do: min(@retry_base * Integer.pow(2, attempt), @retry_cap)
+
+  defp now(), do: System.monotonic_time(:millisecond)
 
   defp fetch(@instance_auth_key, config), do: ExAws.InstanceMeta.security_credentials(config)
 
@@ -187,55 +249,25 @@ defmodule ExAws.Config.AuthCache do
     end
   end
 
-  defp call_refresh(request) do
-    case GenServer.call(__MODULE__, request, 30_000) do
-      {:ok, auth} -> auth
-      {:error, kind, reason, stacktrace} -> :erlang.raise(kind, reason, stacktrace)
-    end
-  end
-
   defp capture(fun) do
     {:ok, fun.()}
   catch
     kind, reason -> {:error, kind, reason, __STACKTRACE__}
   end
 
-  defp log_failure({:ok, _auth}), do: :ok
+  defp next_refresh_in(auth), do: max(0, expires_in(auth) - @refresh_lead_time)
 
-  defp log_failure({:error, kind, reason, stacktrace}) do
-    require Logger
-
-    Logger.error(
-      "Failed to refresh AWS credentials: #{Exception.format(kind, reason, stacktrace)}"
-    )
+  # Milliseconds until the credentials expire; 0 when the expiration is absent or unreadable.
+  defp expires_in(%{expiration: expiration}) when is_integer(expiration) do
+    (expiration - System.os_time(:second)) * 1000
   end
 
-  defp next_refresh_in(%{expiration: expiration}) when is_integer(expiration) do
-    try do
-      expires_in_ms = (expiration - System.os_time(:second)) * 1000
-
-      # refresh lead_time before auth expires, unless the time has passed
-      # otherwise refresh needed now
-      max(0, expires_in_ms - @refresh_lead_time)
-    rescue
-      _e -> 0
+  defp expires_in(%{expiration: expiration}) when is_binary(expiration) do
+    case NaiveDateTime.from_iso8601(expiration) do
+      {:ok, expires_at} -> NaiveDateTime.diff(expires_at, NaiveDateTime.utc_now(), :millisecond)
+      {:error, _reason} -> 0
     end
   end
 
-  defp next_refresh_in(%{expiration: expiration}) when is_binary(expiration) do
-    try do
-      expires_in_ms =
-        expiration
-        |> NaiveDateTime.from_iso8601!()
-        |> NaiveDateTime.diff(NaiveDateTime.utc_now(), :millisecond)
-
-      # refresh lead_time before auth expires, unless the time has passed
-      # otherwise refresh needed now
-      max(0, expires_in_ms - @refresh_lead_time)
-    rescue
-      _e -> 0
-    end
-  end
-
-  defp next_refresh_in(_), do: 0
+  defp expires_in(_auth), do: 0
 end
