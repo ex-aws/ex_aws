@@ -297,16 +297,39 @@ defmodule ExAws.AuthCacheTest do
       end)
 
       stub_http(&instance_role_response(&1, key: "AKIDNEW"))
-      run_refresh(cache, :aws_instance_auth, config, 1, timer(:aws_instance_auth))
+      retry_timer = timer(:aws_instance_auth)
+      run_refresh(cache, :aws_instance_auth, config, 1, retry_timer)
 
       assert instance_role_config().access_key_id == "AKIDNEW"
+      assert timer(:aws_instance_auth) != retry_timer
+    end
+
+    for {label, expiration} <- [
+          {"expire within the margin", 30},
+          {"have no readable expiration", "garbage"}
+        ] do
+      test "fetched credentials that #{label} are a failed fetch" do
+        expiration = unquote(expiration)
+        expiration = if is_integer(expiration), do: expires_at(expiration), else: expiration
+        requests = stub_http(&instance_role_response(&1, expiration: expiration))
+
+        assert_raise RuntimeError, ~r/expire within 60 s or have no readable expiration/, fn ->
+          instance_role_config()
+        end
+
+        assert_raise RuntimeError, ~r/expire within 60 s/, fn -> instance_role_config() end
+        assert :counters.get(requests, 1) == 2
+        assert :ets.lookup(ExAws.Config.AuthCache, :aws_instance_auth) == []
+        assert :ets.lookup(ExAws.Config.AuthCache, {:timer, :aws_instance_auth}) == []
+      end
     end
 
     test "a background refresh stops once the credentials are no longer valid" do
-      stub_http(&instance_role_response(&1, expires_in: 30))
+      stub_http(&instance_role_response/1)
       config = instance_role_config()
       cache = Process.whereis(ExAws.Config.AuthCache)
       timer = timer(:aws_instance_auth)
+      put_cached(:aws_instance_auth, expires_at(30))
 
       stub_http(fn _url -> {:ok, %{status_code: 500, body: ""}} end)
       capture_log(fn -> run_refresh(cache, :aws_instance_auth, config, 0, timer) end)
@@ -333,8 +356,9 @@ defmodule ExAws.AuthCacheTest do
   describe "pod identity" do
     setup :set_mox_global
 
-    setup do
-      token_file = Path.join(System.tmp_dir!(), "ex_aws_pod_identity_token")
+    @describetag :tmp_dir
+    setup %{tmp_dir: tmp_dir} do
+      token_file = Path.join(tmp_dir, "token")
       File.write!(token_file, "pod-token")
       System.put_env("AWS_CONTAINER_CREDENTIALS_FULL_URI", "http://169.254.170.23/v1/credentials")
       System.put_env("AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE", token_file)
@@ -342,7 +366,6 @@ defmodule ExAws.AuthCacheTest do
       on_exit(fn ->
         System.delete_env("AWS_CONTAINER_CREDENTIALS_FULL_URI")
         System.delete_env("AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE")
-        File.rm(token_file)
         restart_auth_cache()
       end)
     end
@@ -435,7 +458,10 @@ defmodule ExAws.AuthCacheTest do
         "Token" => "instance-token",
         # 8 minutes: inside the 5-minute lead time plus 3, so the scheduled
         # refresh does not fire during a test.
-        "Expiration" => expires_at(Keyword.get(opts, :expires_in, 480))
+        "Expiration" =>
+          Keyword.get_lazy(opts, :expiration, fn ->
+            expires_at(Keyword.get(opts, :expires_in, 480))
+          end)
       }
 
       {:ok, %{status_code: 200, body: Jason.encode!(body)}}
@@ -476,6 +502,15 @@ defmodule ExAws.AuthCacheTest do
   defp run_refresh(cache, key, config, attempt, timer) do
     send(cache, {:refresh, key, config, attempt, timer})
     :sys.get_state(cache)
+  end
+
+  # The table is protected: write from the cache process.
+  defp put_cached(key, expiration) do
+    :sys.replace_state(ExAws.Config.AuthCache, fn ets ->
+      [{^key, auth}] = :ets.lookup(ets, key)
+      true = :ets.insert(ets, {key, %{auth | expiration: expiration}})
+      ets
+    end)
   end
 
   defp age_failure(key, ms) do

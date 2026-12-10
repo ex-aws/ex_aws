@@ -55,7 +55,14 @@ defmodule ExAws.Config.AuthCache do
     reply =
       with :none <- valid_cached(ets, key),
            :none <- recent_failure(ets, key) do
-        fetch_and_store(key, config, ets)
+        case fetch_and_store(key, config, ets) do
+          {:error, _kind, _reason, _stacktrace} = error ->
+            :ets.insert(ets, {{:last_failure, key}, now(), error})
+            error
+
+          result ->
+            result
+        end
       end
 
     {:reply, reply, ets}
@@ -182,28 +189,21 @@ defmodule ExAws.Config.AuthCache do
   end
 
   defp fetch_and_store(key, config, ets) do
-    case capture(fn -> fetch(key, config) end) do
+    case capture(fn -> fetch_valid(key, config) end) do
       {:ok, :unavailable} ->
         {:ok, %{}}
 
-      {:ok, auth} ->
+      {:ok, auth} = result ->
         store(key, config, auth, ets)
-        {:ok, auth}
+        result
 
-      {:error, _kind, _reason, _stacktrace} = error ->
-        :ets.insert(ets, {{:last_failure, key}, now(), error})
+      error ->
         error
     end
   end
 
   defp background_refresh(key, config, attempt, ets) do
-    case capture(fn -> fetch(key, config) end) do
-      {:ok, :unavailable} ->
-        :ok
-
-      {:ok, auth} ->
-        store(key, config, auth, ets)
-
+    case fetch_and_store(key, config, ets) do
       {:error, kind, reason, stacktrace} ->
         require Logger
 
@@ -214,6 +214,9 @@ defmodule ExAws.Config.AuthCache do
         if valid_cached(ets, key) != :none do
           schedule_refresh(key, config, retry_delay(attempt), attempt + 1, ets)
         end
+
+      _result ->
+        :ok
     end
   end
 
@@ -238,6 +241,25 @@ defmodule ExAws.Config.AuthCache do
   def retry_delay(attempt), do: min(@retry_base * Integer.pow(2, attempt), @retry_cap)
 
   defp now(), do: System.monotonic_time(:millisecond)
+
+  # Credentials a caller could not use are a failed fetch, so they are not stored and
+  # do not arm a refresh timer.
+  defp fetch_valid(key, config) do
+    case fetch(key, config) do
+      :unavailable ->
+        :unavailable
+
+      auth ->
+        if expires_in(auth) <= @validity_margin do
+          raise "AWS credentials from the #{source_name(key)} expire within #{div(@validity_margin, 1000)} s or have no readable expiration"
+        end
+
+        auth
+    end
+  end
+
+  defp source_name(@instance_auth_key), do: "instance role"
+  defp source_name(@pod_identity_auth_key), do: "pod identity"
 
   defp fetch(@instance_auth_key, config), do: ExAws.InstanceMeta.security_credentials(config)
 
