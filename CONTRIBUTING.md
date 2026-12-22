@@ -23,7 +23,7 @@ These service modules now live in their own packages, and have a variety of main
 
 The ExAws organization is happy to accept new services, but be advised that you the contributor are committing to maintain the service. If this is not a responsibility that you want, please simply maintain the code under your own GitHub account.
 
-After you have built a project following the rest of this document, create an issue on the main `ex_aws` project asking for a repo for the project. After one is created, create a PR from your project to the new, empty project. If the review process is succesful it will be merged, and you will be given commit rights on that repository.
+After you have built a project following the rest of this document, create an issue on the main `ex_aws` project asking for a repo for the project. After one is created, create a PR from your project to the new, empty project. If the review process is successful it will be merged, and you will be given commit rights on that repository.
 
 ### Determine the Operation
 
