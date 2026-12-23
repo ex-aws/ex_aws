@@ -3192,12 +3192,12 @@ location_regions = [
       "services" => %{
         "bedrock" => %{
           "endpoints" => %{
-            "us-gov-east-1" => %{},
+            "us-gov-east-1" => %{"hostname" => "bedrock-fips.us-gov-east-1.amazonaws.com"},
             "us-gov-east-1-fips" => %{
               "credentialScope" => %{"region" => "us-gov-east-1"},
               "hostname" => "bedrock-fips.us-gov-east-1.amazonaws.com"
             },
-            "us-gov-west-1" => %{},
+            "us-gov-west-1" => %{"hostname" => "bedrock-fips.us-gov-west-1.amazonaws.com"},
             "us-gov-west-1-fips" => %{
               "credentialScope" => %{"region" => "us-gov-west-1"},
               "hostname" => "bedrock-fips.us-gov-west-1.amazonaws.com"
@@ -3207,12 +3207,12 @@ location_regions = [
         "bedrock-runtime" => %{
           "defaults" => %{"credentialScope" => %{"service" => "bedrock"}},
           "endpoints" => %{
-            "us-gov-east-1" => %{},
+            "us-gov-east-1" => %{"hostname" => "bedrock-runtime-fips.us-gov-east-1.amazonaws.com"},
             "us-gov-east-1-fips" => %{
               "credentialScope" => %{"region" => "us-gov-east-1"},
               "hostname" => "bedrock-runtime-fips.us-gov-east-1.amazonaws.com"
             },
-            "us-gov-west-1" => %{},
+            "us-gov-west-1" => %{"hostname" => "bedrock-runtime-fips.us-gov-west-1.amazonaws.com"},
             "us-gov-west-1-fips" => %{
               "credentialScope" => %{"region" => "us-gov-west-1"},
               "hostname" => "bedrock-runtime-fips.us-gov-west-1.amazonaws.com"
@@ -3250,6 +3250,12 @@ location_regions = [
           }
         },
         "elasticache" => %{"endpoints" => %{"us-gov-east-1" => %{}, "us-gov-west-1" => %{}}},
+        "email" => %{
+          "endpoints" => %{
+            "us-gov-east-1" => %{"hostname" => "email-fips.us-gov-east-1.amazonaws.com"},
+            "us-gov-west-1" => %{"hostname" => "email-fips.us-gov-west-1.amazonaws.com"}
+          }
+        },
         "fsx" => %{
           "endpoints" => %{
             "us-gov-east-1" => %{

@@ -170,4 +170,15 @@ defmodule ExAws.ConfigTest do
                "maps.geo.us-gov-west-1.amazonaws.com"
     end
   end
+
+  test "GovCloud SES and Bedrock resolve to their FIPS endpoints" do
+    for {service, host} <- [
+          ses: "email-fips.us-gov-west-1.amazonaws.com",
+          bedrock: "bedrock-fips.us-gov-west-1.amazonaws.com",
+          bedrock_runtime: "bedrock-runtime-fips.us-gov-west-1.amazonaws.com"
+        ] do
+      assert {service, ExAws.Config.new(service, region: "us-gov-west-1").host} ==
+               {service, host}
+    end
+  end
 end
