@@ -128,6 +128,14 @@ defmodule ExAws.ConfigTest do
     end
   end
 
+  test "SES regions" do
+    for region <-
+          ~w(ap-east-2 ap-northeast-3 ap-southeast-3 ap-southeast-4 ap-southeast-5
+             ap-southeast-6 ap-southeast-7 ca-west-1 eu-central-2 eu-south-2) do
+      assert ExAws.Config.new(:ses, region: region).host == "email.#{region}.amazonaws.com"
+    end
+  end
+
   describe "Amazon Location services" do
     test "data plane hosts and signing names" do
       for {service, host, signing_name} <- [
